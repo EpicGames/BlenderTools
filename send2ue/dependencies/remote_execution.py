@@ -8,6 +8,7 @@ import time as _time
 import socket as _socket
 import logging as _logging
 import threading as _threading
+from collections import deque as _deque
 
 # Protocol constants (see PythonScriptRemoteExecution.cpp for the full protocol definition)
 _PROTOCOL_VERSION = 1                                   # Protocol version number
@@ -388,6 +389,8 @@ class _RemoteExecutionCommandConnection(object):
         self._remote_node_id = remote_node_id
         self._command_listen_socket = None
         self._command_channel_socket = _socket.socket() # This type is only here to appease PyLint
+        self._command_channel_buffer = b''
+        self._command_channel_messages = _deque()
 
     def open(self, broadcast_connection):
         '''
@@ -407,6 +410,8 @@ class _RemoteExecutionCommandConnection(object):
         Args:
             broadcast_connection (_RemoteExecutionBroadcastConnection): The broadcast connection to send UDP based messages over.
         '''
+        self._command_channel_buffer = b''
+        self._command_channel_messages.clear()
         broadcast_connection.broadcast_close_connection(self._remote_node_id)
         if self._command_channel_socket:
             self._command_channel_socket.close()
@@ -454,12 +459,23 @@ class _RemoteExecutionCommandConnection(object):
         Returns:
             The message that was received.
         '''
-        data = self._command_channel_socket.recv(DEFAULT_RECEIVE_BUFFER_SIZE)
-        if data:
-            message = _RemoteExecutionMessage(None, None)
-            if message.from_json_bytes(data) and message.passes_receive_filter(self._node_id) and message.type_ == expected_type:
-                return message
-        raise RuntimeError('Remote party failed to send a valid response!')
+        while True:
+            while self._command_channel_messages:
+                json_str = self._command_channel_messages.popleft()
+                message = _RemoteExecutionMessage(None, None)
+                if (
+                    message.from_json(json_str)
+                    and message.passes_receive_filter(self._node_id)
+                    and message.type_ == expected_type
+                ):
+                    return message
+
+            data = self._command_channel_socket.recv(DEFAULT_RECEIVE_BUFFER_SIZE)
+            if not data:
+                raise RuntimeError('Remote party failed to send a valid response!')
+            buffer = self._command_channel_buffer + data
+            objects, self._command_channel_buffer = _extract_json_objects(buffer)
+            self._command_channel_messages.extend(objects)
 
     def _init_command_listen_socket(self):
         '''
@@ -594,6 +610,47 @@ class _RemoteExecutionMessage(object):
         '''
         json_str = json_bytes.decode('utf-8')
         return self.from_json(json_str)
+
+
+def _extract_json_objects(buffer):
+    '''
+    Extract complete JSON objects from the TCP stream.
+
+    Args:
+        buffer (bytes): Unconsumed bytes from the command channel.
+
+    Returns:
+        tuple: A list of JSON strings and the remaining original bytes.
+    '''
+    try:
+        text = buffer.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        # A read can end inside a UTF-8 character.
+        text = buffer[:exc.start].decode('utf-8')
+
+    decoder = _json.JSONDecoder()
+    objects = []
+    char_index = byte_index = 0
+    while char_index < len(text):
+        if text[char_index] in ' \t\r\n':
+            char_index += 1
+            byte_index += 1
+            continue
+
+        if text[char_index] != '{':
+            break
+        try:
+            _, end = decoder.raw_decode(text, char_index)
+        except ValueError:
+            break
+
+        json_str = text[char_index:end]
+        objects.append(json_str)
+        byte_index += len(json_str.encode('utf-8'))
+        char_index = end
+
+    return objects, buffer[byte_index:]
+
 
 def _time_now(now=None):
     '''
